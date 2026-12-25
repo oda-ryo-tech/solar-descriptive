@@ -188,3 +188,157 @@ for (figure_number in seq_along(variables)) {
 }
 save_csv(do.call(rbind, frequency_tables), "frequencies.csv")
 message("保存先：", normalizePath(output_dir))
+
+# 5. 神奈川県：横浜の観測値と、一戸建て世帯の分布で重み付けした日照時間 --------
+# 2020年国勢調査の県別500mメッシュ（一戸建てに住む一般世帯数）を、
+# 1991～2020年の1kmメッシュ日照時間平年値に対応させる。
+# 使用資料：
+# https://www.e-stat.go.jp/gis/statmap-search （統計表T001183、神奈川県）
+# https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-G02-v3_0.html
+# https://www.data.jma.go.jp/yokohama/shosai/03-about/01-sosiki/
+if (!requireNamespace("foreign", quietly = TRUE)) {
+  install.packages("foreign", repos = "https://cloud.r-project.org")
+}
+
+download_archive <- function(url, filename) {
+  path <- file.path(raw_dir, filename)
+  if (!file.exists(path)) {
+    temp_path <- tempfile(tmpdir = raw_dir, fileext = ".zip")
+    on.exit(unlink(temp_path))
+    download.file(url, temp_path, mode = "wb")
+    stopifnot(nrow(unzip(temp_path, list = TRUE)) > 0)
+    if (!file.rename(temp_path, path)) stop("ZIPファイルを保存できません。")
+  }
+  path
+}
+
+# 表の冒頭には英数字の列名の次に日本語見出しがある。まず数値列の意味を確認する。
+# KEY_CODE は9桁の500mメッシュコード。上8桁が親の1kmメッシュコードとなる。
+census_url <- paste0("https://www.e-stat.go.jp/gis/statmap-search/data?",
+                     "statsId=T001183&code=14&downloadType=2")
+census_zip <- download_archive(census_url, "T001183_14.zip")
+census_name <- "tblT001183H14.txt"
+census_path <- unzip(census_zip, files = census_name, exdir = tempdir())
+census_rows <- read.csv(census_path, colClasses = "character", fileEncoding = "CP932",
+                        na.strings = character(), stringsAsFactors = FALSE)
+stopifnot(grepl("一戸建世帯数", census_rows$T001183007[1], fixed = TRUE))
+census_rows <- census_rows[-1, ]
+stopifnot(all(grepl("^[0-9]{8}[1-4]$", census_rows$KEY_CODE)),
+          !anyDuplicated(census_rows$KEY_CODE),
+          all(census_rows$HTKSYORI %in% c("0", "1", "2")))
+
+# 区分0は通常、1は合算先、2は秘匿して別メッシュに合算した行。
+# 秘匿元の「*」は0世帯を意味しない。既に合算先に含まれるため、足すのは0・1の行だけ。
+# 秘匿元と合算先が異なる1km区画なら、合算先の日照を割り当てる近似になる。
+is_suppressed <- census_rows$HTKSYORI == "2"
+stopifnot(all(census_rows$T001183007[is_suppressed] == "*"),
+          all(census_rows$HTKSAKI[is_suppressed] %in%
+                census_rows$KEY_CODE[census_rows$HTKSYORI == "1"]))
+published <- census_rows[!is_suppressed, ]
+stopifnot(all(grepl("^[0-9]+$", published$T001183007)))
+reported_households <- as.numeric(published$T001183007)
+weights_1km <- aggregate(list(households = reported_households),
+                         list(mesh = substr(published$KEY_CODE, 1, 8)), sum)
+# 世帯数が0の区画は平均に寄与しない。県境付近も、県別に公表された世帯数を使用する。
+weights_1km <- subset(weights_1km, households > 0)
+
+# G02_001：1kmメッシュ番号、G02_071：年間日照時間（0.1時間単位）。
+# 県に必要な1次メッシュだけを取得する。近傍探索用に、各タイルの県外部分も読み取る。
+read_weather_tile <- function(tile) {
+  name <- paste0("G02-22_", tile, "-jgd_GML.zip")
+  url <- paste0("https://nlftp.mlit.go.jp/ksj/gml/data/G02/G02-22/", name)
+  archive <- download_archive(url, name)
+  entries <- unzip(archive, list = TRUE)$Name
+  member <- entries[endsWith(tolower(entries), ".dbf")]
+  stopifnot(length(member) == 1L)
+  dbf_path <- unzip(archive, files = member, exdir = tempdir())
+  tab <- foreign::read.dbf(dbf_path, as.is = TRUE)
+  stopifnot(all(c("G02_001", "G02_071") %in% names(tab)))
+  year_total <- as.numeric(tab$G02_071)
+  year_total[year_total == 999999] <- NA_real_  # 製品仕様書の欠測コード
+  data.frame(mesh = as.character(tab$G02_001), hours = year_total / 10)
+}
+
+tiles <- sort(unique(substr(weights_1km$mesh, 1, 4)))
+mesh_weather <- do.call(rbind, lapply(tiles, read_weather_tile))
+stopifnot(!anyDuplicated(mesh_weather$mesh),
+          all(mesh_weather$hours >= 0 & mesh_weather$hours <= 8760, na.rm = TRUE))
+comparison <- merge(weights_1km, mesh_weather, by = "mesh", all.x = TRUE)
+matched <- !is.na(comparison$hours)
+n_households <- sum(comparison$households)
+used_households <- sum(comparison$households[matched])
+# 照合できた世帯だけでの平均。分子は世帯数×日照時間の合計。
+matched_hours <- weighted.mean(comparison$hours[matched], comparison$households[matched])
+
+# 観測所の公表座標を含む1kmメッシュを求める。3次メッシュは緯度30秒、経度45秒。
+# 行・列に直してから1ずつ動かすと、上位の区画をまたぐ隣接メッシュも抽出できる。
+row_col_to_mesh <- function(row, col) {
+  sprintf("%02d%02d%d%d%d%d", row %/% 80L, col %/% 80L,
+          (row %% 80L) %/% 10L, (col %% 80L) %/% 10L, row %% 10L, col %% 10L)
+}
+mesh_to_row_col <- function(mesh) {
+  digits <- as.integer(strsplit(mesh, "", fixed = TRUE)[[1]])
+  c(row = (10L * digits[1] + digits[2]) * 80L + digits[5] * 10L + digits[7],
+    col = (10L * digits[3] + digits[4]) * 80L + digits[6] * 10L + digits[8])
+}
+station_lat <- 35 + 26.3 / 60
+station_lon <- 139 + 39.1 / 60
+station_mesh <- row_col_to_mesh(floor(station_lat * 120), floor((station_lon - 100) * 80))
+station_grid_hours <- mesh_weather$hours[match(station_mesh, mesh_weather$mesh)]
+station_observed <- subset(prefecture_data, code == 14 & station == "横浜")$hours
+stopifnot(length(station_observed) == 1L, is.finite(station_observed),
+          is.finite(station_grid_hours))
+
+# 補完法：日照が得られない正の世帯数の区画に、接する最大8区画（斜めを含む）のうち
+# 日照のある区画の単純平均を割り当てる。県境や海岸でも気象タイル内の有効な値を使う。
+offset <- subset(expand.grid(row = -1:1, col = -1:1), row != 0 | col != 0)
+neighbor_records <- data.frame(missing_mesh = character(), neighbor_mesh = character(),
+                               hours = numeric())
+hours_filled <- hours_low <- hours_high <- comparison$hours
+for (i in which(!matched)) {
+  rc <- mesh_to_row_col(comparison$mesh[i])
+  neighbors <- row_col_to_mesh(rc["row"] + offset$row, rc["col"] + offset$col)
+  hours <- mesh_weather$hours[match(neighbors, mesh_weather$mesh)]
+  if (all(is.na(hours))) stop("近傍に日照データがありません：", comparison$mesh[i])
+  neighbor_records <- rbind(neighbor_records,
+    data.frame(missing_mesh = comparison$mesh[i], neighbor_mesh = neighbors, hours = hours))
+  hours_filled[i] <- mean(hours, na.rm = TRUE)
+  hours_low[i] <- min(hours, na.rm = TRUE)
+  hours_high[i] <- max(hours, na.rm = TRUE)
+}
+all_hours <- weighted.mean(hours_filled, comparison$households)
+# 欠測区画に近傍の最小値・最大値を与えた場合の結果も比較する（信頼区間ではない）。
+low_hours <- weighted.mean(hours_low, comparison$households)
+high_hours <- weighted.mean(hours_high, comparison$households)
+stopifnot(low_hours <= all_hours, all_hours <= high_hours,
+          !anyNA(hours_filled), sum(reported_households) == n_households)
+
+# 「差」は、横浜の観測値から比較値を引く向きに統一した。
+kanagawa_summary <- data.frame(
+  measure = c("横浜地方気象台の観測平年値", "横浜地方気象台を含むメッシュ",
+              "県内一戸建て世帯の加重平均（近傍平均で補完）"),
+  hours = c(station_observed, station_grid_hours, all_hours)
+)
+kanagawa_summary$observation_minus_measure <- station_observed - kanagawa_summary$hours
+kanagawa_coverage <- data.frame(
+  published_500m = nrow(published), suppressed_500m = sum(is_suppressed),
+  merged_destination_500m = sum(census_rows$HTKSYORI == "1"),
+  published_zero_500m = sum(reported_households == 0),
+  suppressed_across_1km = sum(substr(census_rows$KEY_CODE[is_suppressed], 1, 8) !=
+                               substr(census_rows$HTKSAKI[is_suppressed], 1, 8)),
+  positive_1km = nrow(comparison), matched_1km = sum(matched),
+  missing_1km = sum(!matched), total_households = n_households,
+  matched_households = used_households, imputed_households = n_households - used_households,
+  original_coverage_pct = 100 * used_households / n_households,
+  matched_only_hours = matched_hours, neighbor_mean_hours = all_hours,
+  neighbor_min_hours = low_hours, neighbor_max_hours = high_hours,
+  station_mesh = station_mesh, station_mesh_minus_weighted = station_grid_hours - all_hours
+)
+comparison$filled_hours <- hours_filled
+comparison$imputed <- !matched
+save_csv(kanagawa_summary, "kanagawa_summary.csv")
+save_csv(kanagawa_coverage, "kanagawa_coverage.csv")
+save_csv(comparison, "kanagawa_mesh.csv")
+save_csv(neighbor_records, "kanagawa_neighbors.csv")
+print(kanagawa_summary)
+print(kanagawa_coverage)
